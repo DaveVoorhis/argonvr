@@ -83,10 +83,11 @@ _VIDEO_SIDECAR_CACHE_MAX = 512
 _DATES_CACHE = {"timestamp": 0.0, "populated": False, "dates": [], "etag": ""}
 _DATES_CACHE_LOCK = threading.Lock()
 
-# Video generation concurrency limiter & job status tracker
+# Video generation concurrency limiter, job status tracker & rename serialization lock
 _VIDEO_GEN_SEMA = threading.BoundedSemaphore(2)
 _VIDEO_JOBS = {}  # filename -> {status, error, startedAt, updatedAt}
 _VIDEO_JOBS_LOCK = threading.Lock()
+_VIDEO_RENAME_LOCK = threading.Lock()
 
 # On-demand live.jpg snapshot cache & concurrency guards
 _LIVE_SNAPSHOT_CACHE = {}  # cam_id -> {"ts": float, "seg_key": tuple, "jpeg": bytes, "etag": str}
@@ -107,6 +108,10 @@ _CLIP_TIMESTAMP_RE = re.compile(
     r'_(?P<date>\d{8})_(?P<time>\d{6})(?:_\d+)?\.(?:m3u8|ts|mp4)$',
     re.IGNORECASE
 )
+
+# Disallowed characters for user-provided video filenames (cross-platform safe)
+_INVALID_VIDEO_NAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+_MAX_VIDEO_FILENAME_BYTES = 200
 
 
 def _cleanup_orphaned_video_temps():
@@ -387,6 +392,18 @@ def _hhmmss_to_seconds(hhmmss_str):
     return hrs * 3600 + mins * 60 + secs
 
 
+def _parse_hms_to_seconds(hms_str):
+    """Converts an HH:MM:SS string into seconds since midnight."""
+    if not hms_str or not isinstance(hms_str, str):
+        return None
+    parts = hms_str.strip().split(':')
+    if len(parts) == 3 and all(p.isdigit() for p in parts):
+        hrs, mins, secs = int(parts[0]), int(parts[1]), int(parts[2])
+        if 0 <= hrs <= 24 and 0 <= mins < 60 and 0 <= secs < 60:
+            return hrs * 3600 + mins * 60 + secs
+    return None
+
+
 def _resolve_video_file(raw_filename, allow_json=False):
     """Validates and resolves a video (or sidecar .json) filename strictly inside ABS_VIDEO_DIR."""
     if not raw_filename or not isinstance(raw_filename, str):
@@ -410,6 +427,49 @@ def _resolve_video_file(raw_filename, allow_json=False):
         return None, None
 
     return clean_name, candidate
+
+
+def _validate_new_video_filename(raw_new_name):
+    """Validates and normalizes a user-supplied target video filename inside ABS_VIDEO_DIR."""
+    if not raw_new_name or not isinstance(raw_new_name, str):
+        return None, None, "New filename is required"
+
+    candidate_name = raw_new_name.strip()
+    if not candidate_name:
+        return None, None, "New filename cannot be empty"
+
+    if _INVALID_VIDEO_NAME_CHARS_RE.search(candidate_name):
+        return None, None, 'Filename cannot contain path separators or <>:"/\\|?* characters'
+
+    if candidate_name.startswith('.'):
+        return None, None, "Filename cannot start with a dot"
+
+    # Strip trailing .mp4 (case-insensitive) to validate the stem cleanly, then re-append .mp4
+    if candidate_name.lower().endswith('.mp4'):
+        stem = candidate_name[:-4]
+    else:
+        stem = candidate_name
+
+    stem = stem.strip()
+    if not stem:
+        return None, None, "Filename cannot be empty"
+
+    if stem in ('.', '..') or stem.startswith('.') or stem.endswith('.'):
+        return None, None, "Filename cannot start or end with a dot"
+
+    lower_stem = stem.lower()
+    if lower_stem.endswith('.part') or lower_stem.endswith('.tmp'):
+        return None, None, "Filename cannot end with reserved suffix .part or .tmp"
+
+    normalized = f"{stem}.mp4"
+    if len(normalized.encode('utf-8')) > _MAX_VIDEO_FILENAME_BYTES:
+        return None, None, "Filename is too long"
+
+    clean_name, filepath = _resolve_video_file(normalized, allow_json=False)
+    if not clean_name or not filepath or clean_name != normalized:
+        return None, None, "Invalid target video filename"
+
+    return clean_name, filepath, None
 
 
 def _build_video_entry(filename, st, include_segments=False):
@@ -477,6 +537,12 @@ def _build_video_entry(filename, st, include_segments=False):
             entry["startTime"] = sidecar_data["startTime"]
         if not entry["endTime"] and sidecar_data.get("endTime"):
             entry["endTime"] = sidecar_data["endTime"]
+        if not match and sidecar_data.get("createdAt"):
+            entry["createdAt"] = sidecar_data["createdAt"]
+        if entry["startSec"] is None and entry["startTime"]:
+            entry["startSec"] = _parse_hms_to_seconds(entry["startTime"])
+        if entry["endSec"] is None and entry["endTime"]:
+            entry["endSec"] = _parse_hms_to_seconds(entry["endTime"])
         entry["sidecarUrl"] = f"/api/video/stream?file={quote(sidecar_name)}"
 
     return entry
@@ -877,21 +943,33 @@ def _write_video_sidecar_json(
         end_date,
         start_time_fmt,
         end_time_fmt,
-        clip_segments_meta
+        clip_segments_meta,
+        created_at=None
 ):
     """Atomically writes the sidecar .json file alongside a generated MP4 video in ABS_VIDEO_DIR."""
     base_path = os.path.splitext(mp4_filepath)[0]
     sidecar_path = f"{base_path}.json"
     sidecar_tmp = f"{sidecar_path}.tmp"
 
+    filename = os.path.basename(mp4_filepath)
+    if not created_at:
+        match = _VIDEO_FILENAME_RE.match(filename)
+        if match:
+            cd = match.group("cdate")
+            ct = match.group("ctime")
+            created_at = f"{cd[0:4]}-{cd[4:6]}-{cd[6:8]} {ct[0:2]}:{ct[2:4]}:{ct[4:6]}"
+        else:
+            created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
     total_duration = round(sum(float(s.get("duration") or 0.0) for s in clip_segments_meta), 2)
     payload = {
-        "filename": os.path.basename(mp4_filepath),
+        "filename": filename,
         "camId": cam_id,
         "date": start_date,
         "startTime": start_time_fmt,
         "endDate": end_date,
         "endTime": end_time_fmt,
+        "createdAt": created_at,
         "duration": total_duration,
         "segments": clip_segments_meta
     }
@@ -1222,6 +1300,7 @@ class SecureAuthHandler(http.server.SimpleHTTPRequestHandler):
                 '/api/video/list',
                 '/api/videos',
                 '/api/video/status',
+                '/api/video/rename',
         )
         ):
             self.send_header('Cache-Control', 'no-cache, must-revalidate, max-age=0')
@@ -1545,8 +1624,10 @@ class SecureAuthHandler(http.server.SimpleHTTPRequestHandler):
 
         is_download = query_params.get('download', ['0'])[0].lower() in ('1', 'true', 'yes')
         disposition = 'attachment' if is_download else 'inline'
+        ascii_fallback = clean_name.encode('ascii', 'replace').decode('ascii').replace('"', '_')
+        encoded_utf8 = quote(clean_name)
         extra_headers = {
-            'Content-Disposition': f'{disposition}; filename="{clean_name}"'
+            'Content-Disposition': f'{disposition}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_utf8}'
         }
 
         range_header = self.headers.get('Range')
@@ -1592,6 +1673,174 @@ class SecureAuthHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         self._send_json({"status": "not_found", "filename": clean_name}, status=404, send_body=send_body)
+
+    def _handle_video_rename(self):
+        """Renames a video file and updates/moves its sidecar .json inside ABS_VIDEO_DIR."""
+        payload, err = self._read_json_body()
+        if err:
+            self._send_json({"error": err[1]}, status=err[0])
+            return
+
+        if not isinstance(payload, dict):
+            self._send_json({"error": "Invalid JSON payload"}, status=400)
+            return
+
+        raw_old = (
+                payload.get('oldFilename')
+                or payload.get('filename')
+                or payload.get('file')
+                or payload.get('from')
+        )
+        raw_new = (
+                payload.get('newFilename')
+                or payload.get('newName')
+                or payload.get('to')
+        )
+
+        old_name, old_path = _resolve_video_file(raw_old, allow_json=False)
+        if not old_name or not old_path:
+            self._send_json({"error": "Invalid or missing source video filename"}, status=400)
+            return
+
+        new_name, new_path, val_err = _validate_new_video_filename(raw_new)
+        if val_err or not new_name or not new_path:
+            self._send_json({"error": val_err or "Invalid target video filename"}, status=400)
+            return
+
+        with _VIDEO_RENAME_LOCK:
+            if not os.path.isfile(old_path):
+                self._send_json({"error": "Video file not found"}, status=404)
+                return
+
+            with _VIDEO_JOBS_LOCK:
+                for check_name in (old_name, new_name):
+                    job = _VIDEO_JOBS.get(check_name)
+                    if job and job.get("status") in ("queued", "running"):
+                        self._send_json(
+                            {"error": "Video is currently being generated and cannot be renamed yet"},
+                            status=409
+                        )
+                        return
+
+            if old_name == new_name:
+                try:
+                    st = os.stat(old_path)
+                    entry = _build_video_entry(old_name, st, include_segments=False)
+                    self._send_json(
+                        {
+                            "status": "renamed",
+                            "oldFilename": old_name,
+                            "filename": new_name,
+                            "video": entry,
+                        },
+                        status=200
+                    )
+                except OSError as e:
+                    self._send_json({"error": f"Failed to inspect video file: {e}"}, status=500)
+                return
+
+            is_same_file = False
+            if os.path.exists(new_path):
+                try:
+                    is_same_file = os.path.samefile(old_path, new_path)
+                except OSError:
+                    is_same_file = False
+                if not is_same_file:
+                    self._send_json({"error": f"A video named '{new_name}' already exists"}, status=409)
+                    return
+
+            try:
+                old_st = os.stat(old_path)
+                old_entry = _build_video_entry(old_name, old_st, include_segments=True)
+
+                old_sidecar_path = os.path.splitext(old_path)[0] + '.json'
+                new_sidecar_path = os.path.splitext(new_path)[0] + '.json'
+
+                existing_sidecar = None
+                had_sidecar = os.path.isfile(old_sidecar_path)
+                if had_sidecar:
+                    try:
+                        with open(old_sidecar_path, 'r', encoding='utf-8') as sf:
+                            parsed = json.load(sf)
+                        if isinstance(parsed, dict):
+                            existing_sidecar = parsed
+                    except Exception as e:
+                        print(f"[⚠️] Could not read sidecar {old_sidecar_path} during rename: {e}")
+
+                os.rename(old_path, new_path)
+
+                # Update or create sidecar JSON so camera/date/time/createdAt metadata survive custom names
+                should_write_sidecar = (
+                        existing_sidecar is not None
+                        or any(old_entry.get(k) for k in ("camId", "date", "startTime", "endTime"))
+                )
+                if should_write_sidecar:
+                    sidecar_payload = dict(existing_sidecar) if existing_sidecar is not None else {}
+                    sidecar_payload["filename"] = new_name
+                    for key in ("camId", "date", "endDate", "startTime", "endTime", "createdAt", "duration"):
+                        if not sidecar_payload.get(key) and old_entry.get(key) is not None:
+                            sidecar_payload[key] = old_entry[key]
+                    if "segments" not in sidecar_payload and isinstance(old_entry.get("segments"), list):
+                        sidecar_payload["segments"] = old_entry["segments"]
+
+                    sidecar_tmp = f"{new_sidecar_path}.tmp"
+                    try:
+                        with open(sidecar_tmp, 'w', encoding='utf-8') as sf:
+                            json.dump(sidecar_payload, sf, indent=2)
+
+                        if had_sidecar and old_sidecar_path != new_sidecar_path:
+                            same_sidecar_inode = False
+                            if os.path.exists(new_sidecar_path):
+                                try:
+                                    same_sidecar_inode = os.path.samefile(old_sidecar_path, new_sidecar_path)
+                                except OSError:
+                                    same_sidecar_inode = False
+                            if same_sidecar_inode:
+                                os.remove(old_sidecar_path)
+                                os.replace(sidecar_tmp, new_sidecar_path)
+                            else:
+                                os.replace(sidecar_tmp, new_sidecar_path)
+                                try:
+                                    os.remove(old_sidecar_path)
+                                except OSError:
+                                    pass
+                        else:
+                            os.replace(sidecar_tmp, new_sidecar_path)
+                    except OSError as e:
+                        print(f"[⚠️] Failed to update sidecar JSON for '{new_name}': {e}")
+                        if os.path.exists(sidecar_tmp):
+                            try:
+                                os.remove(sidecar_tmp)
+                            except OSError:
+                                pass
+                elif had_sidecar and old_sidecar_path != new_sidecar_path:
+                    try:
+                        os.rename(old_sidecar_path, new_sidecar_path)
+                    except OSError as e:
+                        print(f"[⚠️] Failed to rename sidecar JSON for '{new_name}': {e}")
+
+                with _VIDEO_SIDECAR_LOCK:
+                    _VIDEO_SIDECAR_CACHE.pop(old_sidecar_path, None)
+                    _VIDEO_SIDECAR_CACHE.pop(new_sidecar_path, None)
+                with _VIDEO_JOBS_LOCK:
+                    _VIDEO_JOBS.pop(old_name, None)
+
+                new_st = os.stat(new_path)
+                new_entry = _build_video_entry(new_name, new_st, include_segments=False)
+
+                print(f"[✏️] Renamed video '{old_name}' -> '{new_name}' (requested by {self.address_string()})")
+                self._send_json(
+                    {
+                        "status": "renamed",
+                        "oldFilename": old_name,
+                        "filename": new_name,
+                        "video": new_entry,
+                    },
+                    status=200
+                )
+            except OSError as e:
+                print(f"[❌] Failed to rename video '{old_name}' -> '{new_name}': {e}")
+                self._send_json({"error": f"Failed to rename video file: {e}"}, status=500)
 
     def _handle_video_delete(self, path_no_query, query_params):
         """Deletes a specified video file and its sidecar .json from ABS_VIDEO_DIR."""
@@ -1959,6 +2208,10 @@ class SecureAuthHandler(http.server.SimpleHTTPRequestHandler):
             except Exception as e:
                 print(f"[❌] Error handling /api/video/create request: {e}")
                 self._send_json({"error": str(e)}, status=500)
+            return
+
+        if path_no_query == '/api/video/rename':
+            self._handle_video_rename()
             return
 
         if path_no_query == '/api/video/delete' or path_no_query.startswith('/api/video/delete/'):
