@@ -1,4 +1,4 @@
-const CACHE_NAME = 'argonvr-cache-v41';
+const CACHE_NAME = 'argonvr-cache-v42';
 
 // Install the service worker
 self.addEventListener('install', event => {

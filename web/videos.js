@@ -1,6 +1,5 @@
 (() => {
     let CAM_PALETTE = ['#3498db'];
-    const PLAYBACK_SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 8, 16];
     const DEFAULT_VIDEO_FILENAME_RE = /^.+_\d{8}_\d{6}-(?:\d{8}_)?\d{6}_\d{8}_\d{6}(?:_\d+)?\.mp4$/i;
     const INVALID_VIDEO_NAME_CHARS_RE = /[<>:"/\\|?*\x00-\x1f\x7f]/;
 
@@ -86,33 +85,23 @@
     const npCam = document.getElementById('np-cam');
     const npMeta = document.getElementById('np-meta');
     const npBtnDownload = document.getElementById('np-btn-download');
-    let npBtnRename = document.getElementById('np-btn-rename');
+    const npBtnRename = document.getElementById('np-btn-rename');
     const npBtnDelete = document.getElementById('np-btn-delete');
 
     const vpBtnPlay = document.getElementById('vp-btn-play');
+    const vpBtnPrevClip = document.getElementById('vp-btn-prev-clip');
     const vpBtnSkipBack = document.getElementById('vp-btn-skip-back');
     const vpBtnSkipFwd = document.getElementById('vp-btn-skip-fwd');
+    const vpBtnNextClip = document.getElementById('vp-btn-next-clip');
     const vpScrubber = document.getElementById('vp-scrubber');
+    const scrubberTicksEl = document.getElementById('vp-scrubber-ticks');
+    const scrubberTooltipEl = document.getElementById('vp-scrubber-tooltip');
     const vpTimeLabel = document.getElementById('vp-time-label');
     const vpSpeedSelect = document.getElementById('vp-speed-select');
     const vpBtnFullscreen = document.getElementById('vp-btn-fullscreen');
 
-    let vpBtnPrevClip = document.getElementById('vp-btn-prev-clip');
-    let vpBtnNextClip = document.getElementById('vp-btn-next-clip');
-
-    // Remove mute button if present in markup (audio is never recorded)
-    const legacyMuteBtn = document.getElementById('vp-btn-mute');
-    if (legacyMuteBtn) {
-        legacyMuteBtn.remove();
-    }
-
-    // Prevent transport time label from wrapping when displaying wall-clock time
-    if (vpTimeLabel) {
-        vpTimeLabel.style.whiteSpace = 'nowrap';
-        vpTimeLabel.style.minWidth = 'max-content';
-    }
-
     const videosListEl = document.getElementById('videos-list');
+    const videoItemTemplate = document.getElementById('video-item-template');
 
     const deleteModal = document.getElementById('videos-delete-modal');
     const deletePromptEl = document.getElementById('videos-delete-prompt');
@@ -120,12 +109,13 @@
     const modalCancelBtn = document.getElementById('videos-modal-cancel');
     const modalConfirmBtn = document.getElementById('videos-modal-confirm');
 
-    let renameModal = document.getElementById('videos-rename-modal');
-    let renameSubtitleEl = null;
-    let renameInputEl = null;
-    let renameErrorEl = null;
-    let renameCancelBtn = null;
-    let renameConfirmBtn = null;
+    const renameModal = document.getElementById('videos-rename-modal');
+    const renameForm = document.getElementById('videos-rename-form');
+    const renameSubtitleEl = document.getElementById('videos-rename-subtitle');
+    const renameInputEl = document.getElementById('videos-rename-input');
+    const renameErrorEl = document.getElementById('videos-rename-error');
+    const renameCancelBtn = document.getElementById('videos-rename-cancel');
+    const renameConfirmBtn = document.getElementById('videos-rename-confirm');
 
     // State
     let allVideos = [];
@@ -134,8 +124,6 @@
     let pendingDeleteVideo = null;
     let pendingRenameVideo = null;
     let isScrubbingVideo = false;
-    let scrubberTicksEl = null;
-    let scrubberTooltipEl = null;
 
     function getCustomVideoTitle(video) {
         if (!video || !video.filename) return null;
@@ -152,350 +140,6 @@
             return `${customTitle}  •  ${formatVideoWindow(video, ' ')} (${sizeLabel})`;
         }
         return `${formatVideoWindow(video, ' ')} (${sizeLabel})`;
-    }
-
-    function initClipSkipButtons() {
-        const baseBtnClass = (vpBtnSkipBack && vpBtnSkipBack.className)
-            ? vpBtnSkipBack.className
-            : 'ctrl-btn';
-
-        if (!vpBtnPrevClip && vpBtnSkipBack && vpBtnSkipBack.parentNode) {
-            vpBtnPrevClip = document.createElement('button');
-            vpBtnPrevClip.type = 'button';
-            vpBtnPrevClip.id = 'vp-btn-prev-clip';
-            vpBtnPrevClip.className = baseBtnClass;
-            vpBtnPrevClip.textContent = '⏮ Clip';
-            vpBtnPrevClip.title = 'Previous stitched clip (Shift + Left Arrow)';
-            vpBtnPrevClip.disabled = true;
-            vpBtnPrevClip.style.whiteSpace = 'nowrap';
-            vpBtnSkipBack.parentNode.insertBefore(vpBtnPrevClip, vpBtnSkipBack);
-        }
-
-        if (!vpBtnNextClip && vpBtnSkipFwd && vpBtnSkipFwd.parentNode) {
-            vpBtnNextClip = document.createElement('button');
-            vpBtnNextClip.type = 'button';
-            vpBtnNextClip.id = 'vp-btn-next-clip';
-            vpBtnNextClip.className = baseBtnClass;
-            vpBtnNextClip.textContent = 'Clip ⏭';
-            vpBtnNextClip.title = 'Next stitched clip (Shift + Right Arrow)';
-            vpBtnNextClip.disabled = true;
-            vpBtnNextClip.style.whiteSpace = 'nowrap';
-            vpBtnSkipFwd.parentNode.insertBefore(vpBtnNextClip, vpBtnSkipFwd.nextSibling);
-        }
-    }
-
-    function initRenameUi() {
-        if (!document.getElementById('videos-rename-style')) {
-            const styleEl = document.createElement('style');
-            styleEl.id = 'videos-rename-style';
-            styleEl.textContent = `
-                .video-item-title {
-                    font-size: 0.96rem;
-                    font-weight: 600;
-                    color: #f3f6fb;
-                    margin-bottom: 2px;
-                    word-break: break-word;
-                }
-                .rename-video-btn {
-                    background: rgba(52, 152, 219, 0.16);
-                    border-color: rgba(52, 152, 219, 0.45);
-                    color: #9ed4ff;
-                }
-                .rename-video-btn:hover:not(:disabled) {
-                    background: rgba(52, 152, 219, 0.3);
-                    border-color: rgba(52, 152, 219, 0.75);
-                    color: #ffffff;
-                }
-                .videos-rename-modal {
-                    position: fixed;
-                    inset: 0;
-                    z-index: 2500;
-                    display: flex;
-                    align-items: center;
-                    justify-content: center;
-                    padding: 16px;
-                    background: rgba(0, 0, 0, 0.72);
-                    backdrop-filter: blur(3px);
-                }
-                .videos-rename-modal.hidden {
-                    display: none;
-                }
-                .videos-rename-dialog {
-                    width: 100%;
-                    max-width: 440px;
-                    background: #171b22;
-                    color: #e8eef5;
-                    border: 1px solid rgba(255, 255, 255, 0.14);
-                    border-radius: 10px;
-                    padding: 20px;
-                    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
-                    display: flex;
-                    flex-direction: column;
-                    gap: 12px;
-                }
-                .videos-rename-title {
-                    margin: 0;
-                    font-size: 1.08rem;
-                    font-weight: 600;
-                    color: #ffffff;
-                }
-                .videos-rename-subtitle {
-                    margin: 0;
-                    font-size: 0.84rem;
-                    color: #a6b1c2;
-                    word-break: break-all;
-                }
-                .videos-rename-input-row {
-                    display: flex;
-                    align-items: stretch;
-                    border: 1px solid rgba(255, 255, 255, 0.2);
-                    border-radius: 6px;
-                    background: #0d1016;
-                    overflow: hidden;
-                }
-                .videos-rename-input-row:focus-within {
-                    border-color: #3498db;
-                    box-shadow: 0 0 0 2px rgba(52, 152, 219, 0.28);
-                }
-                .videos-rename-input {
-                    flex: 1 1 auto;
-                    min-width: 0;
-                    border: none;
-                    outline: none;
-                    background: transparent;
-                    color: #f4f7fb;
-                    font-size: 0.95rem;
-                    padding: 10px 12px;
-                }
-                .videos-rename-ext {
-                    display: flex;
-                    align-items: center;
-                    padding: 0 11px;
-                    background: rgba(255, 255, 255, 0.06);
-                    border-left: 1px solid rgba(255, 255, 255, 0.12);
-                    color: #9aa7b8;
-                    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-                    font-size: 0.86rem;
-                    user-select: none;
-                }
-                .videos-rename-error {
-                    margin: 0;
-                    min-height: 1.1em;
-                    font-size: 0.82rem;
-                    color: #ff7b7b;
-                }
-                .videos-rename-error:empty {
-                    display: none;
-                }
-                .videos-rename-actions {
-                    display: flex;
-                    justify-content: flex-end;
-                    gap: 10px;
-                    margin-top: 4px;
-                }
-                .videos-rename-save-btn {
-                    background: #2574a9;
-                    border-color: #3498db;
-                    color: #ffffff;
-                }
-                .videos-rename-save-btn:hover:not(:disabled) {
-                    background: #2e8ece;
-                }
-            `;
-            document.head.appendChild(styleEl);
-        }
-
-        if (!npBtnRename && npBtnDelete && npBtnDelete.parentNode) {
-            npBtnRename = document.createElement('button');
-            npBtnRename.type = 'button';
-            npBtnRename.id = 'np-btn-rename';
-            npBtnRename.className = 'ctrl-btn rename-video-btn';
-            npBtnRename.textContent = '✏️ Rename';
-            npBtnRename.disabled = true;
-            npBtnDelete.parentNode.insertBefore(npBtnRename, npBtnDelete);
-        }
-
-        if (!renameModal) {
-            renameModal = document.createElement('div');
-            renameModal.id = 'videos-rename-modal';
-            renameModal.className = 'videos-rename-modal hidden';
-            renameModal.setAttribute('role', 'dialog');
-            renameModal.setAttribute('aria-modal', 'true');
-            renameModal.setAttribute('aria-labelledby', 'videos-rename-title');
-
-            const dialog = document.createElement('form');
-            dialog.className = 'videos-rename-dialog';
-            dialog.noValidate = true;
-
-            const titleEl = document.createElement('h3');
-            titleEl.id = 'videos-rename-title';
-            titleEl.className = 'videos-rename-title';
-            titleEl.textContent = 'Rename Recorded Video';
-
-            renameSubtitleEl = document.createElement('p');
-            renameSubtitleEl.className = 'videos-rename-subtitle';
-
-            const inputRow = document.createElement('div');
-            inputRow.className = 'videos-rename-input-row';
-
-            renameInputEl = document.createElement('input');
-            renameInputEl.type = 'text';
-            renameInputEl.id = 'videos-rename-input';
-            renameInputEl.className = 'videos-rename-input';
-            renameInputEl.maxLength = 190;
-            renameInputEl.autocomplete = 'off';
-            renameInputEl.spellcheck = false;
-            renameInputEl.placeholder = 'Enter new video name';
-
-            const extSpan = document.createElement('span');
-            extSpan.className = 'videos-rename-ext';
-            extSpan.textContent = '.mp4';
-
-            inputRow.appendChild(renameInputEl);
-            inputRow.appendChild(extSpan);
-
-            renameErrorEl = document.createElement('p');
-            renameErrorEl.className = 'videos-rename-error';
-            renameErrorEl.setAttribute('role', 'alert');
-
-            const actions = document.createElement('div');
-            actions.className = 'videos-rename-actions';
-
-            renameCancelBtn = document.createElement('button');
-            renameCancelBtn.type = 'button';
-            renameCancelBtn.id = 'videos-rename-cancel';
-            renameCancelBtn.className = 'ctrl-btn';
-            renameCancelBtn.textContent = 'Cancel';
-
-            renameConfirmBtn = document.createElement('button');
-            renameConfirmBtn.type = 'submit';
-            renameConfirmBtn.id = 'videos-rename-confirm';
-            renameConfirmBtn.className = 'ctrl-btn videos-rename-save-btn';
-            renameConfirmBtn.textContent = '✏️ Rename';
-
-            actions.appendChild(renameCancelBtn);
-            actions.appendChild(renameConfirmBtn);
-
-            dialog.appendChild(titleEl);
-            dialog.appendChild(renameSubtitleEl);
-            dialog.appendChild(inputRow);
-            dialog.appendChild(renameErrorEl);
-            dialog.appendChild(actions);
-            renameModal.appendChild(dialog);
-
-            const modalHost = (deleteModal && deleteModal.parentNode) || videosView || document.body;
-            modalHost.appendChild(renameModal);
-
-            dialog.addEventListener('submit', (e) => {
-                e.preventDefault();
-                confirmRenameVideo();
-            });
-            renameCancelBtn.addEventListener('click', () => closeRenameModal());
-            renameInputEl.addEventListener('input', () => {
-                if (renameErrorEl) renameErrorEl.textContent = '';
-            });
-            renameModal.addEventListener('click', (e) => {
-                if (e.target === renameModal) {
-                    closeRenameModal();
-                }
-            });
-        }
-    }
-
-    function initScrubberTicksContainer() {
-        if (!vpScrubber || !vpScrubber.parentNode) return;
-
-        if (!document.getElementById('vp-scrubber-ticks-style')) {
-            const styleEl = document.createElement('style');
-            styleEl.id = 'vp-scrubber-ticks-style';
-            styleEl.textContent = `
-                .vp-scrubber-wrap {
-                    position: relative;
-                    flex: 1 1 auto;
-                    display: flex;
-                    align-items: center;
-                    min-width: 80px;
-                }
-                .vp-scrubber-wrap > #vp-scrubber {
-                    width: 100%;
-                    flex: 1 1 auto;
-                    margin: 0;
-                    position: relative;
-                    z-index: 2;
-                }
-                .vp-scrubber-ticks {
-                    position: absolute;
-                    inset: 0;
-                    pointer-events: none;
-                    z-index: 3;
-                    overflow: visible;
-                }
-                .vp-scrubber-tick {
-                    position: absolute;
-                    top: 50%;
-                    width: 2px;
-                    height: 12px;
-                    background: #ffcc00;
-                    border-radius: 1px;
-                    transform: translate(-50%, -50%);
-                    box-shadow: 0 0 2px rgba(0, 0, 0, 0.9);
-                    opacity: 0.92;
-                    transition: transform 0.12s ease, background-color 0.12s ease;
-                }
-                .vp-scrubber-tick.active-hover {
-                    background: #ffffff;
-                    transform: translate(-50%, -50%) scaleY(1.35) scaleX(1.3);
-                }
-                .vp-scrubber-tooltip {
-                    position: absolute;
-                    bottom: calc(100% + 8px);
-                    transform: translateX(-50%);
-                    background: rgba(15, 18, 24, 0.94);
-                    color: #f5f7fa;
-                    border: 1px solid rgba(255, 204, 0, 0.45);
-                    border-radius: 4px;
-                    padding: 3px 7px;
-                    font-size: 11px;
-                    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-                    white-space: nowrap;
-                    pointer-events: none;
-                    z-index: 10;
-                    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
-                    opacity: 0;
-                    transition: opacity 0.1s ease;
-                }
-                .vp-scrubber-tooltip.visible {
-                    opacity: 1;
-                }
-                .vp-scrubber-tooltip.on-transition {
-                    border-color: #ffcc00;
-                    color: #ffcc00;
-                }
-            `;
-            document.head.appendChild(styleEl);
-        }
-
-        let wrap = vpScrubber.parentNode;
-        if (!wrap.classList.contains('vp-scrubber-wrap')) {
-            wrap = document.createElement('div');
-            wrap.className = 'vp-scrubber-wrap';
-            vpScrubber.parentNode.insertBefore(wrap, vpScrubber);
-            wrap.appendChild(vpScrubber);
-        }
-
-        scrubberTicksEl = wrap.querySelector('.vp-scrubber-ticks');
-        if (!scrubberTicksEl) {
-            scrubberTicksEl = document.createElement('div');
-            scrubberTicksEl.className = 'vp-scrubber-ticks';
-            wrap.appendChild(scrubberTicksEl);
-        }
-
-        scrubberTooltipEl = wrap.querySelector('.vp-scrubber-tooltip');
-        if (!scrubberTooltipEl) {
-            scrubberTooltipEl = document.createElement('div');
-            scrubberTooltipEl.className = 'vp-scrubber-tooltip';
-            wrap.appendChild(scrubberTooltipEl);
-        }
     }
 
     function getEffectiveClipDuration() {
@@ -620,27 +264,6 @@
         scrubberTooltipEl.classList.add('visible');
     }
 
-    initClipSkipButtons();
-    initRenameUi();
-    initScrubberTicksContainer();
-
-    function initPlaybackSpeedOptions() {
-        if (!vpSpeedSelect) return;
-        const previousRate = parseFloat(vpSpeedSelect.value) || 1;
-        const selectedRate = PLAYBACK_SPEEDS.includes(previousRate) ? previousRate : 1;
-
-        vpSpeedSelect.innerHTML = '';
-        PLAYBACK_SPEEDS.forEach((rate) => {
-            const opt = document.createElement('option');
-            opt.value = String(rate);
-            opt.textContent = `${rate}x`;
-            if (rate === selectedRate) {
-                opt.selected = true;
-            }
-            vpSpeedSelect.appendChild(opt);
-        });
-    }
-
     function applyPlaybackSpeed() {
         if (!videoPlayer || !vpSpeedSelect) return;
         const rate = parseFloat(vpSpeedSelect.value) || 1;
@@ -654,8 +277,6 @@
             vpSpeedSelect.value = '1';
         }
     }
-
-    initPlaybackSpeedOptions();
 
     function formatSecondsAsClock(secSinceMidnight) {
         const total = ((Math.floor(secSinceMidnight) % 86400) + 86400) % 86400;
@@ -1027,7 +648,7 @@
         videosView.classList.remove('hidden');
 
         if (toolbarToggleBtn) {
-            toolbarToggleBtn.style.display = 'none';
+            toolbarToggleBtn.classList.add('hidden');
         }
 
         if (pushHistory && (!history.state || history.state.view !== 'videos')) {
@@ -1049,7 +670,7 @@
         if (dashboardView) dashboardView.classList.remove('hidden');
 
         if (toolbarToggleBtn) {
-            toolbarToggleBtn.style.display = '';
+            toolbarToggleBtn.classList.remove('hidden');
         }
 
         resumeDashboardActivity();
@@ -1073,8 +694,7 @@
         overlayText.textContent = 'Select a recorded video to play';
 
         npCam.textContent = 'No Video Selected';
-        npCam.style.color = '#bbb';
-        npCam.style.borderColor = 'transparent';
+        npCam.style.removeProperty('--cam-color');
         npMeta.textContent = 'Choose a video from the list to begin playback';
 
         npBtnDownload.href = '#';
@@ -1212,6 +832,8 @@
             return;
         }
 
+        if (!videoItemTemplate) return;
+
         const isPlaying = !videoPlayer.paused && !videoPlayer.ended;
 
         videos.forEach((video) => {
@@ -1219,103 +841,59 @@
             const camColor = resolveCameraColor(video.camId);
             const customTitle = getCustomVideoTitle(video);
 
-            const card = document.createElement('div');
-            card.className = `video-item-card${isSelected ? ' active' : ''}`;
+            const fragment = videoItemTemplate.content.cloneNode(true);
+            const card = fragment.querySelector('.video-item-card');
+            card.classList.toggle('active', isSelected);
             card.dataset.filename = video.filename;
             card.style.setProperty('--item-cam-color', camColor);
 
-            // Top Row: Camera badge + File size
-            const topRow = document.createElement('div');
-            topRow.className = 'video-item-top';
+            card.querySelector('.video-item-cam-badge').textContent = formatCamLabel(video.camId);
+            card.querySelector('.video-item-size').textContent = formatBytes(video.size);
 
-            const camBadge = document.createElement('span');
-            camBadge.className = 'video-item-cam-badge';
-            camBadge.textContent = formatCamLabel(video.camId);
+            const titleRow = card.querySelector('.video-item-title');
+            if (customTitle && video.date && video.startTime && video.endTime) {
+                titleRow.textContent = customTitle;
+            } else {
+                titleRow.remove();
+            }
 
-            const sizeSpan = document.createElement('span');
-            sizeSpan.className = 'video-item-size';
-            sizeSpan.textContent = formatBytes(video.size);
+            card.querySelector('.video-item-window').textContent = formatVideoWindow(video, '  •  ');
 
-            topRow.appendChild(camBadge);
-            topRow.appendChild(sizeSpan);
-
-            // Middle Row: Optional custom title + Date & Time Window
-            const windowRow = document.createElement('div');
-            windowRow.className = 'video-item-window';
-            windowRow.textContent = formatVideoWindow(video, '  •  ');
-
-            // Sub-metadata: Created timestamp & filename
-            const subMeta = document.createElement('div');
-            subMeta.className = 'video-item-submeta';
-            const createdSpan = document.createElement('span');
             const clipCount = Number.isFinite(Number(video.segmentCount))
                 ? Number(video.segmentCount)
                 : (Array.isArray(video.segments) ? video.segments.length : 0);
             const segCount = clipCount > 1 ? ` • ${clipCount} clips` : '';
-            createdSpan.textContent = `Created: ${video.createdAt || 'Unknown'}${segCount}`;
-            subMeta.appendChild(createdSpan);
+            card.querySelector('.video-item-created').textContent = `Created: ${video.createdAt || 'Unknown'}${segCount}`;
 
-            const fileRow = document.createElement('div');
-            fileRow.className = 'video-item-filename';
-            fileRow.textContent = video.filename;
+            card.querySelector('.video-item-filename').textContent = video.filename;
 
-            // Actions Row: Play/Pause, Download, Rename, Delete
-            const actionsRow = document.createElement('div');
-            actionsRow.className = 'video-item-actions';
-
-            const itemPlayBtn = document.createElement('button');
-            itemPlayBtn.type = 'button';
+            const itemPlayBtn = card.querySelector('.item-play-btn');
             const itemPlaying = isSelected && isPlaying;
-            itemPlayBtn.className = `ctrl-btn item-play-btn${itemPlaying ? ' playing' : ''}`;
+            itemPlayBtn.classList.toggle('playing', itemPlaying);
             itemPlayBtn.textContent = itemPlaying ? '⏸ Pause' : '▶ Play';
             itemPlayBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
                 handleSelectOrToggleVideo(video);
             });
 
-            const itemDownloadLink = document.createElement('a');
-            itemDownloadLink.className = 'ctrl-btn download-video-btn';
+            const itemDownloadLink = card.querySelector('.download-video-btn');
             itemDownloadLink.href = video.downloadUrl || `/api/video/stream?file=${encodeURIComponent(video.filename)}&download=1`;
             itemDownloadLink.setAttribute('download', video.filename);
-            itemDownloadLink.textContent = '⬇ Download';
             itemDownloadLink.addEventListener('click', (e) => {
                 e.stopPropagation();
             });
 
-            const itemRenameBtn = document.createElement('button');
-            itemRenameBtn.type = 'button';
-            itemRenameBtn.className = 'ctrl-btn rename-video-btn';
-            itemRenameBtn.textContent = '✏️ Rename';
+            const itemRenameBtn = card.querySelector('.rename-video-btn');
             itemRenameBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
                 openRenameModal(video);
             });
 
-            const itemDeleteBtn = document.createElement('button');
-            itemDeleteBtn.type = 'button';
-            itemDeleteBtn.className = 'ctrl-btn delete-video-btn';
-            itemDeleteBtn.textContent = '🗑️ Delete';
+            const itemDeleteBtn = card.querySelector('.delete-video-btn');
             itemDeleteBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
                 openDeleteModal(video);
             });
-
-            actionsRow.appendChild(itemPlayBtn);
-            actionsRow.appendChild(itemDownloadLink);
-            actionsRow.appendChild(itemRenameBtn);
-            actionsRow.appendChild(itemDeleteBtn);
-
-            card.appendChild(topRow);
-            if (customTitle && video.date && video.startTime && video.endTime) {
-                const titleRow = document.createElement('div');
-                titleRow.className = 'video-item-title';
-                titleRow.textContent = customTitle;
-                card.appendChild(titleRow);
-            }
-            card.appendChild(windowRow);
-            card.appendChild(subMeta);
-            card.appendChild(fileRow);
-            card.appendChild(actionsRow);
 
             card.addEventListener('click', () => {
                 if (activeFilename !== video.filename) {
@@ -1325,7 +903,7 @@
                 }
             });
 
-            videosListEl.appendChild(card);
+            videosListEl.appendChild(fragment);
         });
     }
 
@@ -1355,7 +933,7 @@
         applyPlaybackSpeed();
 
         npCam.textContent = formatCamLabel(video.camId);
-        npCam.style.color = camColor;
+        npCam.style.setProperty('--cam-color', camColor);
         npMeta.textContent = formatNowPlayingMeta(video);
 
         npBtnDownload.href = downloadUrl;
@@ -1498,7 +1076,7 @@
         const camColor = resolveCameraColor(updatedVideo.camId);
 
         npCam.textContent = formatCamLabel(updatedVideo.camId);
-        npCam.style.color = camColor;
+        npCam.style.setProperty('--cam-color', camColor);
         npMeta.textContent = formatNowPlayingMeta(updatedVideo);
         npBtnDownload.href = downloadUrl;
         npBtnDownload.setAttribute('download', updatedVideo.filename);
@@ -1794,6 +1372,31 @@
             const currentVideo = allVideos.find(v => v.filename === activeFilename);
             if (currentVideo) {
                 openDeleteModal(currentVideo);
+            }
+        });
+    }
+
+    if (renameForm) {
+        renameForm.addEventListener('submit', (e) => {
+            e.preventDefault();
+            confirmRenameVideo();
+        });
+    }
+
+    if (renameCancelBtn) {
+        renameCancelBtn.addEventListener('click', () => closeRenameModal());
+    }
+
+    if (renameInputEl) {
+        renameInputEl.addEventListener('input', () => {
+            if (renameErrorEl) renameErrorEl.textContent = '';
+        });
+    }
+
+    if (renameModal) {
+        renameModal.addEventListener('click', (e) => {
+            if (e.target === renameModal) {
+                closeRenameModal();
             }
         });
     }
