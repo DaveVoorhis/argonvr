@@ -40,6 +40,7 @@ This is human-written.
 23. Improved motion detection rejects light changes.
 24. Improved video playback smoothness.
 25. Heatmap highlighting on camera rollover.
+26. Renameable videos.
 
 ## Features
 
